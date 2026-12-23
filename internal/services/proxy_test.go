@@ -658,6 +658,56 @@ func TestProxy_SecurityHeaders(t *testing.T) {
 	}
 }
 
+// Large but plausible headers reach the app; anything over the proxy's 64 KiB
+// limit is refused before it does.
+func TestHTTPProxy_RejectsOversizedHeaders(t *testing.T) {
+	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("backend listen: %v", err)
+	}
+	defer backendLn.Close()
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})}
+	go srv.Serve(backendLn)
+	defer srv.Shutdown(context.Background())
+
+	pm := NewProxyManager()
+	public := getFreePort(t)
+	ep := ServiceEndpoint{
+		App:        "test",
+		Name:       "web",
+		HostBind:   backendLn.Addr().(*net.TCPAddr).Port,
+		PublicPort: public,
+		Flow:       api.FlowTCP,
+		Protocol:   api.ListenerProtocolHTTP,
+		Auth: &api.ListenerAuth{Rules: []api.ListenerAuthRule{{
+			Path:     "/",
+			Type:     "prefix",
+			Strategy: "public",
+		}}},
+	}
+	pm.StartListener(ep)
+	defer pm.StopAll()
+	time.Sleep(100 * time.Millisecond)
+
+	for _, tc := range []struct{ headerBytes, want int }{
+		{48 << 10, http.StatusOK},
+		{80 << 10, http.StatusRequestHeaderFieldsTooLarge},
+	} {
+		req, _ := http.NewRequest("GET", fmt.Sprintf("http://127.0.0.1:%d/", public), nil)
+		req.Header.Set("X-Fill", strings.Repeat("a", tc.headerBytes))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%d-byte header: %v", tc.headerBytes, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Errorf("%d-byte header: got status %d, want %d", tc.headerBytes, resp.StatusCode, tc.want)
+		}
+	}
+}
+
 func TestHTTPProxy_RewriteHttpOnlySetCookiePreservesMultibyteValue(t *testing.T) {
 	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

@@ -67,10 +67,17 @@ type TlsMux struct {
 
 	decisionRecorder  TunnelAuthDecisionRecorder
 	tunnelAuthMetrics *TunnelAuthMetricsRegistry
+
+	handshakeTimeout time.Duration // time a client has to finish the TLS handshake
 }
 
 func NewTlsMux(svc *ServiceManager) *TlsMux {
-	return &TlsMux{services: svc, stopCh: make(chan struct{}), tunnelAuthMetrics: NewTunnelAuthMetricsRegistry()}
+	return &TlsMux{
+		services:          svc,
+		stopCh:            make(chan struct{}),
+		tunnelAuthMetrics: NewTunnelAuthMetricsRegistry(),
+		handshakeTimeout:  10 * time.Second,
+	}
 }
 
 // UpdateConfig sets portal hostname, domain, and portal upstream port.
@@ -245,7 +252,9 @@ func (m *TlsMux) serveTLSConn(c net.Conn, services *ServiceManager) {
 		c.Close()
 		return
 	}
-	// Ensure handshake is complete so SNI is available.
+	// Ensure handshake is complete so SNI is available. The deadline covers only
+	// the handshake: the stream that follows may be long-lived or idle.
+	_ = tlsConn.SetDeadline(time.Now().Add(m.handshakeTimeout))
 	if err := tlsConn.Handshake(); err != nil {
 		// INFO not WARN: internet scanner probes with obsolete TLS versions are
 		// expected noise on public-facing devices, not actionable warnings.
@@ -253,6 +262,7 @@ func (m *TlsMux) serveTLSConn(c net.Conn, services *ServiceManager) {
 		_ = tlsConn.Close()
 		return
 	}
+	_ = tlsConn.SetDeadline(time.Time{})
 	state := tlsConn.ConnectionState()
 	host := ""
 	if state.ServerName != "" {
