@@ -678,7 +678,9 @@ func (p *ProxyManager) startHTTPProxy(ln net.Listener, ep ServiceEndpoint) {
 		defer p.wg.Done()
 		log.Printf("INFO: HTTP proxy %s → %s (app=%s listener=%s protocol=%s)", ln.Addr().String(), target, ep.App, ep.Name, ep.Protocol.String())
 		srv := &http.Server{
-			Handler: handler,
+			Handler:           handler,
+			ReadHeaderTimeout: 10 * time.Second,
+			MaxHeaderBytes:    64 << 10,
 			ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 				// L4→L7 hint bridge per plan §D13. Consume the conn-level
 				// hint here (one-shot) and stash it on ctx via

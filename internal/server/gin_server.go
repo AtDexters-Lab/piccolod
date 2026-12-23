@@ -2124,9 +2124,11 @@ func (s *GinServer) Start() error {
 		return fmt.Errorf("bind external HTTP listener: %w", err)
 	}
 	s.httpSrv = &http.Server{
-		Addr:     ":" + port,
-		Handler:  s.router,
-		ErrorLog: newFilteredErrorLogger(),
+		Addr:              ":" + port,
+		Handler:           s.router,
+		ReadHeaderTimeout: 10 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+		ErrorLog:          newFilteredErrorLogger(),
 	}
 
 	if err := s.supervisor.Start(context.Background()); err != nil {
@@ -4539,10 +4541,11 @@ func (s *GinServer) initSecureLoopback() error {
 			}
 			return ctx
 		},
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 60 * time.Second,
-		IdleTimeout:  60 * time.Second,
-		ErrorLog:     newFilteredErrorLogger(),
+		ReadTimeout:    30 * time.Second,
+		WriteTimeout:   60 * time.Second,
+		IdleTimeout:    60 * time.Second,
+		MaxHeaderBytes: 64 << 10,
+		ErrorLog:       newFilteredErrorLogger(),
 	}
 	return nil
 }
@@ -4597,10 +4600,12 @@ func (s *GinServer) startInternalHTTPSListener() {
 		MinVersion: tls.VersionTLS12,
 	}
 	s.internalSrv = &http.Server{
-		Addr:      addr,
-		Handler:   s.router,
-		TLSConfig: tlsCfg,
-		ErrorLog:  newFilteredErrorLogger(),
+		Addr:              addr,
+		Handler:           s.router,
+		TLSConfig:         tlsCfg,
+		ReadHeaderTimeout: 10 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+		ErrorLog:          newFilteredErrorLogger(),
 	}
 
 	go func() {

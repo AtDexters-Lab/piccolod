@@ -83,8 +83,9 @@ func (s *Server) Start(ctx context.Context, listenAddr string) error {
 		BaseContext: func(net.Listener) context.Context {
 			return ctx
 		},
-		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 20 * time.Second, // scan can take up to 10s + D-Bus overhead
+		ReadTimeout:    10 * time.Second,
+		WriteTimeout:   20 * time.Second, // scan can take up to 10s + D-Bus overhead
+		MaxHeaderBytes: 64 << 10,
 	}
 
 	ln, err := net.Listen("tcp", listenAddr)
