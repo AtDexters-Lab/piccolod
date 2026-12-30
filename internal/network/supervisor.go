@@ -306,12 +306,14 @@ func (s *Supervisor) runTick(ctx context.Context) {
 // Bounces and AP toggles are best-effort; their persist failures only lose
 // rate-shaping precision, not safety.
 func (s *Supervisor) recordIntent(now time.Time, hwW, hwE HWAction, apA APAction) (rebootPersisted bool) {
-	// Bounces: each device's bounce is independent → record both arms.
-	if act, ok := hwW.(HWBounce); ok {
-		s.led.RecordBounce(act.Device, now)
-	}
-	if act, ok := hwE.(HWBounce); ok {
-		s.led.RecordBounce(act.Device, now)
+	// Bounces and reconnects: each device is independent → record both arms.
+	for _, a := range []HWAction{hwW, hwE} {
+		switch act := a.(type) {
+		case HWBounce:
+			s.led.RecordBounce(act.Device, now)
+		case HWReconnect:
+			s.led.RecordReconnect(act.Device, now)
+		}
 	}
 
 	// Reboot: at most ONE per tick. Even if both arms decided HWReboot
@@ -380,6 +382,11 @@ func (s *Supervisor) act(ctx context.Context, recordedAt time.Time, hwW, hwE HWA
 		if act, ok := hwE.(HWBounce); ok {
 			go s.fireBounce(ctx, act)
 		}
+		for _, a := range []HWAction{hwW, hwE} {
+			if act, ok := a.(HWReconnect); ok {
+				go s.fireReconnect(act)
+			}
+		}
 	}
 	if s.sysAct != nil && rebootPersisted {
 		if act, ok := hwW.(HWReboot); ok {
@@ -407,6 +414,15 @@ func (s *Supervisor) fireBounce(ctx context.Context, act HWBounce) {
 	log.Printf("INFO: net-supervisor: Bounce(%s) — reason=%q", act.Device, act.Reason)
 	if err := s.devAct.Bounce(bctx, act.Device); err != nil {
 		log.Printf("ERROR: net-supervisor: Bounce(%s) failed: %v", act.Device, err)
+	}
+}
+
+func (s *Supervisor) fireReconnect(act HWReconnect) {
+	for _, port := range act.Ports {
+		log.Printf("INFO: net-supervisor: Reconnect(%s) — reason=%q", port.Iface, act.Reason)
+		if err := s.devAct.Reconnect(act.Device, port); err != nil {
+			log.Printf("ERROR: net-supervisor: Reconnect(%s) failed: %v", port.Iface, err)
+		}
 	}
 }
 
@@ -554,18 +570,28 @@ func (s *Supervisor) CurrentNetworkState() (NetworkTransitionState, uint64, bool
 func logTick(t Tick, hwW, hwE HWAction, apA APAction) {
 	wifi := t.Devices[DeviceWiFi]
 	eth := t.Devices[DeviceEthernet]
-	log.Printf("INFO: net-supervisor.tick: uplink=%s l3=%s nmconn=%s busy=%v wifi=[hw=%s cfg=%s gw=%s rfkill_hard=%v] eth=[hw=%s cfg=%s gw=%s carrier=%v] decisions=[wifi=%s eth=%s ap=%s]",
+	log.Printf("INFO: net-supervisor.tick: uplink=%s l3=%s nmconn=%s busy=%v wifi=[hw=%s cfg=%s gw=%s rfkill_hard=%v lost_routes=%q] eth=[hw=%s cfg=%s gw=%s carrier=%v lost_routes=%q] decisions=[wifi=%s eth=%s ap=%s]",
 		t.ActiveUplink, t.L3Probe, t.NMConn, t.SystemBusy,
-		wifi.HWHealth, wifi.ConfigHealth, wifi.GwReachable, wifi.RfkillHard,
-		eth.HWHealth, eth.ConfigHealth, eth.GwReachable, eth.LinkUp,
+		wifi.HWHealth, wifi.ConfigHealth, wifi.GwReachable, wifi.RfkillHard, ifaceNames(wifi.LostRoutes),
+		eth.HWHealth, eth.ConfigHealth, eth.GwReachable, eth.LinkUp, ifaceNames(eth.LostRoutes),
 		hwActionString(hwW), hwActionString(hwE), apActionString(apA),
 	)
+}
+
+func ifaceNames(ports []PortRef) string {
+	names := make([]string, 0, len(ports))
+	for _, port := range ports {
+		names = append(names, port.Iface)
+	}
+	return strings.Join(names, ",")
 }
 
 func hwActionString(a HWAction) string {
 	switch v := a.(type) {
 	case HWBounce:
 		return "bounce(" + v.Device.String() + ")"
+	case HWReconnect:
+		return "reconnect(" + ifaceNames(v.Ports) + ")"
 	case HWReboot:
 		return "reboot"
 	default:

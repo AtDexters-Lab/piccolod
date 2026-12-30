@@ -2,13 +2,14 @@ package network
 
 import (
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 )
 
 // scenario is a parameterized table-driven catalog test. Each case maps a
 // catalog ID (A1, B1, ...) to its expected HW + AP decisions and Snapshot
-// shape. The 41 catalog scenarios from the RFC are the acceptance bar.
+// shape. The catalog scenarios from the RFC are the acceptance bar.
 type scenario struct {
 	id       string
 	desc     string
@@ -59,6 +60,12 @@ func tick(wifi, eth DeviceObservation, l3 L3ProbeResult, busy bool, uplink Uplin
 	}
 }
 
+func lostRoutes() DeviceObservation {
+	obs := dev(DeviceEthernet, TriHealthy, TriHealthy, TriInactive, true, true)
+	obs.LostRoutes = []PortRef{{Iface: "eth0", Path: "/eth0"}}
+	return obs
+}
+
 func emptyLedger() ActionLedger {
 	return ActionLedger{
 		Bounces:      map[DeviceKind][]time.Time{},
@@ -66,7 +73,7 @@ func emptyLedger() ActionLedger {
 	}
 }
 
-// catalogScenarios enumerates the 41 RFC failure-catalog cases, mapping each
+// catalogScenarios enumerates the RFC failure-catalog cases, mapping each
 // to expected (HW[wifi], HW[eth], AP, Hint, Status).
 func catalogScenarios() []scenario {
 	return []scenario{
@@ -480,7 +487,7 @@ func catalogScenarios() []scenario {
 			wantStatusE: StatusInactive,
 		},
 		{
-			id: "C5", desc: "IP conflict — surface only (NM handles)",
+			id: "C5", desc: "IP conflict that NM sees in time — surface only (NM handles)",
 			tick: tick(
 				dev(DeviceWiFi, TriHealthy, TriHealthy, TriFaulted, false, true),
 				absent(DeviceEthernet),
@@ -534,6 +541,26 @@ func catalogScenarios() []scenario {
 			wantAP:      APExit{}, // gw healthy → exit if active; collapses to APUnchanged when not
 			wantStatusW: StatusHealthy,
 			wantStatusE: StatusInactive,
+		},
+		{
+			id: "C10", desc: "Routes lost after an address conflict — reconnect the port",
+			tick:        tick(absent(DeviceWiFi), lostRoutes(), L3ProbeDown, false, UplinkNone),
+			led:         emptyLedger(),
+			wantHWWiFi:  HWWait{},
+			wantHWEth:   HWReconnect{Device: DeviceEthernet, Ports: lostRoutes().LostRoutes},
+			wantAP:      APUnchanged{},
+			wantStatusW: StatusInactive,
+			wantStatusE: StatusHealthy,
+		},
+		{
+			id: "C10b", desc: "Hardware fault soon after a reconnect — bounce as usual",
+			tick:        tick(absent(DeviceWiFi), dev(DeviceEthernet, TriFaulted, TriInactive, TriInactive, false, false), L3ProbeDown, false, UplinkNone),
+			led:         ActionLedger{LastBounceAt: map[DeviceKind]time.Time{DeviceEthernet: now.Add(-5 * time.Minute)}},
+			wantHWWiFi:  HWWait{},
+			wantHWEth:   HWBounce{Device: DeviceEthernet},
+			wantAP:      APUnchanged{},
+			wantStatusW: StatusInactive,
+			wantStatusE: StatusWedgedAwaitingBudget,
 		},
 		{
 			id: "D3", desc: "Security mode changed — same as D2",
@@ -799,6 +826,15 @@ func assertHWAction(t *testing.T, label string, got, want HWAction) {
 		}
 		if g.Device != w.Device {
 			t.Errorf("%s: HWBounce device = %s, want %s", label, g.Device, w.Device)
+		}
+	case HWReconnect:
+		g, ok := got.(HWReconnect)
+		if !ok {
+			t.Errorf("%s: want HWReconnect, got %T (%+v)", label, got, got)
+			return
+		}
+		if g.Device != w.Device || !slices.Equal(g.Ports, w.Ports) {
+			t.Errorf("%s: HWReconnect = %s %+v, want %s %+v", label, g.Device, g.Ports, w.Device, w.Ports)
 		}
 	case HWReboot:
 		if _, ok := got.(HWReboot); !ok {

@@ -1,6 +1,10 @@
 package network
 
-import "time"
+import (
+	"time"
+
+	"github.com/godbus/dbus/v5"
+)
 
 // Tri is a three-state classification used for HW and Config health per device.
 //
@@ -51,6 +55,12 @@ func (d DeviceKind) String() string {
 	}
 }
 
+// PortRef names one concrete port.
+type PortRef struct {
+	Iface string
+	Path  dbus.ObjectPath
+}
+
 // DeviceObservation is a per-device snapshot from one probe pass.
 type DeviceObservation struct {
 	Kind         DeviceKind
@@ -64,6 +74,10 @@ type DeviceObservation struct {
 	NMState      string // diagnostic only ("activated", "failed", etc.)
 	NMReason     string // diagnostic only ("no_secrets", etc.)
 	Iface        string // e.g. "wlan0", "eth0" (empty if Present=false)
+
+	// LostRoutes are the ports of this kind that are connected but have lost
+	// their IPv4 routes (catalog C10). All ports are checked, not only Iface.
+	LostRoutes []PortRef
 }
 
 // Connectivity is the supervisor's classification of upstream connectivity.

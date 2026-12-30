@@ -5,9 +5,10 @@ import "time"
 // HWAction is the union of HW-recovery decisions emitted by decideHW.
 //
 // Concrete types (sealed):
-//   - HWBounce: bounce a specific device
-//   - HWReboot: escalate to system reboot
-//   - HWWait:   no action this tick (still trying, rate-limited)
+//   - HWBounce:    bounce a specific device
+//   - HWReconnect: reconnect the ports that lost their routes
+//   - HWReboot:    escalate to system reboot
+//   - HWWait:      no action this tick (still trying, rate-limited)
 type HWAction interface {
 	hwActionMarker()
 }
@@ -18,6 +19,15 @@ type HWBounce struct {
 }
 
 func (HWBounce) hwActionMarker() {}
+
+// HWReconnect repairs connections, not hardware. It never leads to a reboot.
+type HWReconnect struct {
+	Device DeviceKind
+	Ports  []PortRef
+	Reason string
+}
+
+func (HWReconnect) hwActionMarker() {}
 
 type HWReboot struct {
 	Reason string
@@ -31,6 +41,11 @@ type HWWait struct {
 
 func (HWWait) hwActionMarker() {}
 
+// reconnectInterval spreads the reconnects of a device kind evenly, at most
+// three in an hour. While the other device still has the address, a reconnect
+// may not help, and some routers shut out a device that keeps asking.
+const reconnectInterval = 20 * time.Minute
+
 // decideHW is the pure HW-recovery decider for one device. Inputs:
 //   - obs:       per-device observation from the current Tick
 //   - led:       action ledger (read-only here; rate-shaping budgets)
@@ -39,7 +54,8 @@ func (HWWait) hwActionMarker() {}
 //
 // Output: exactly one HWAction. Wait is the default; Bounce or Reboot
 // only when the L3 probe AND HW classification both say things are
-// genuinely broken AND a budget slot is available.
+// genuinely broken AND a budget slot is available. Reconnect needs the L3
+// probe AND a port that lost its routes, and never leads to a Reboot.
 func decideHW(obs DeviceObservation, led ActionLedger, tick Tick, dev DeviceKind) HWAction {
 	// Cold-boot grace: don't act for the first 60s of system uptime.
 	// Already enforced in probe layer (HWHealth stays Healthy during grace),
@@ -64,6 +80,13 @@ func decideHW(obs DeviceObservation, led ActionLedger, tick Tick, dev DeviceKind
 	// Hard rfkill: bounce can't help.
 	if obs.RfkillHard {
 		return HWWait{Reason: "rfkill hard-blocked"}
+	}
+
+	// A connected port that has lost its routes (catalog C10) stays that way
+	// until it is connected again.
+	if len(obs.LostRoutes) > 0 && tick.L3Probe == L3ProbeDown &&
+		tick.At.Sub(led.LastBounceAt[dev]) >= reconnectInterval {
+		return HWReconnect{Device: dev, Ports: obs.LostRoutes, Reason: "connected without the IPv4 route to its own subnet + L3 Down"}
 	}
 
 	// Only Faulted HW triggers escalation.

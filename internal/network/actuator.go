@@ -21,6 +21,8 @@ import (
 // AP-mode entry on the same radio (S5-rev / G8).
 type DeviceActuator interface {
 	Bounce(ctx context.Context, dev DeviceKind) error
+	// Reconnect connects one port of the kind again from its profile.
+	Reconnect(dev DeviceKind, port PortRef) error
 }
 
 // APModeActuator manages the AP-mode hotspot. Snapshot consumers query
@@ -47,7 +49,7 @@ var ErrRebootDeferred = errors.New("reboot deferred: system busy")
 // ----- DeviceActuator implementation -----
 
 // realDeviceActuator dispatches Bounce by kind. WiFi: rfkill soft-unblock +
-// nmcli radio wifi off/on. Ethernet: nmcli device disconnect/connect.
+// nmcli radio wifi off/on. Ethernet: nmcli device set managed no/yes.
 //
 // Holds a per-device mutex (apMu shared with APModeActuator on the same
 // device path) so AP-mode entry cannot race with a WiFi bounce.
@@ -94,10 +96,32 @@ func (a *realDeviceActuator) Bounce(ctx context.Context, dev DeviceKind) error {
 	case DeviceWiFi:
 		return a.bounceWiFi(ctx)
 	case DeviceEthernet:
-		return a.bounceEth(ctx)
+		return a.bounceEth()
 	default:
 		return fmt.Errorf("device-actuator: unsupported kind %s", dev)
 	}
+}
+
+// Reconnect looks once more before it acts, because the decision is some seconds
+// old by now: if the routes are back, or the owner has just picked another
+// network, it must not interfere.
+func (a *realDeviceActuator) Reconnect(dev DeviceKind, port PortRef) error {
+	mu, ok := a.mu[dev]
+	if !ok {
+		return fmt.Errorf("device-actuator: unknown kind %s", dev)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+
+	info, err := a.nm.ActiveConnectionInfo(port.Path)
+	if err != nil {
+		return fmt.Errorf("device-actuator: read %s: %w", port.Iface, err)
+	}
+	if !info.LostIPv4Routes() {
+		log.Printf("INFO: device-actuator: %s needs no reconnect any more", port.Iface)
+		return nil
+	}
+	return a.nm.Reconnect(info.Path, port.Path)
 }
 
 func (a *realDeviceActuator) bounceWiFi(ctx context.Context) error {
@@ -160,22 +184,23 @@ func enableWirelessWithRetry(ctx context.Context, nm nmclient.Client) error {
 	return lastErr
 }
 
-func (a *realDeviceActuator) bounceEth(ctx context.Context) error {
+// bounceEth makes NetworkManager let go of the port and take it back, and then
+// autoconnect does the rest. The ladder only gets here while the port is
+// unmanaged or unavailable: there is nothing to disconnect, and NetworkManager
+// refuses an activation that names no profile. A port it never managed has none.
+func (a *realDeviceActuator) bounceEth() error {
 	path := a.devicePathFn(DeviceEthernet)
 	iface := a.ifaceFn(DeviceEthernet)
 	if path == "" {
 		return errors.New("device-actuator: ethernet device absent")
 	}
-	if err := a.nm.Disconnect(path); err != nil {
-		log.Printf("WARN: device-actuator: ethernet disconnect %s: %v", iface, err)
-		// fall-through to settle + reconnect; NM may auto-reconnect.
+	if err := a.nm.SetManaged(path, false); err != nil {
+		log.Printf("WARN: device-actuator: ethernet release %s: %v", iface, err)
+		// fall-through: taking it back is the step that counts.
 	}
-	select {
-	case <-time.After(a.bounceSettleDelay):
-	case <-ctx.Done():
-		return ctx.Err()
+	if err := a.nm.SetManaged(path, true); err != nil {
+		return fmt.Errorf("device-actuator: ethernet take back %s: %w", iface, err)
 	}
-	// NM autoconnect handles reconnection; no explicit reconnect call.
 	return nil
 }
 

@@ -30,8 +30,13 @@ type Client interface {
 	// determined via WaitForActivation or DeviceStateChange.
 	Connect(device dbus.ObjectPath, ssid, passphrase string) (dbus.ObjectPath, dbus.ObjectPath, error)
 
-	// Disconnect deactivates the active connection on the device.
-	Disconnect(device dbus.ObjectPath) error
+	// Reconnect activates the profile of an active connection again on its
+	// device. It returns once NetworkManager has accepted the request.
+	Reconnect(active, device dbus.ObjectPath) error
+
+	// SetManaged tells NetworkManager to manage the device or to let go of it.
+	// The setting outlives a restart of NetworkManager, but not a reboot.
+	SetManaged(device dbus.ObjectPath, managed bool) error
 
 	// SavedWiFiConnections returns all persisted WiFi connection profiles.
 	SavedWiFiConnections() ([]ConnectionProfile, error)

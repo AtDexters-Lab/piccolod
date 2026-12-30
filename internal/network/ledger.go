@@ -25,6 +25,7 @@ type APEvent struct {
 // ActionLedger records what the supervisor itself recently did, used purely
 // for self-rate-shaping. Split into persistent (Reboots — survives boot) and
 // volatile (Bounces, APToggles, LastBounceAt — cleared on tmpfs).
+// LastBounceAt is the last bounce or reconnect: both start the quiet period.
 type ActionLedger struct {
 	Reboots []time.Time
 
@@ -204,6 +205,15 @@ func (s *LedgerStore) LastBounceAtSnapshot() map[DeviceKind]time.Time {
 func (s *LedgerStore) RecordBounce(dev DeviceKind, when time.Time) {
 	s.mu.Lock()
 	s.ledger.Bounces[dev] = append(s.ledger.Bounces[dev], when)
+	s.ledger.LastBounceAt[dev] = when
+	s.mu.Unlock()
+	s.persistVolatile()
+}
+
+// RecordReconnect only updates LastBounceAt. A reconnect uses no bounce slot,
+// because a full bounce budget leads to a reboot.
+func (s *LedgerStore) RecordReconnect(dev DeviceKind, when time.Time) {
+	s.mu.Lock()
 	s.ledger.LastBounceAt[dev] = when
 	s.mu.Unlock()
 	s.persistVolatile()
