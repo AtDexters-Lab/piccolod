@@ -6,6 +6,12 @@
 > state is now authoritative for the bundled UI and internal consumers. See
 > [Network State Authority and Boot Readiness Amendment](20260716-network-state-authority-readiness-amendment.md).
 
+> **Amended (2026-12-29):** added C10, a connected port that has lost its routes,
+> and its repair, `Reconnect`. On that day a server stayed offline until it was
+> restarted by hand, because C5 and C8 left exactly this case to NetworkManager.
+> The Ethernet bounce changed too, because it could not repair anything in the
+> states it is used in (see `DeviceActuator`).
+
 ## Scope
 
 **Problem:** A 24×7 single-user appliance lost LAN + remote reachability for 13 days because `internal/network/watchdog.go::tick()` silently early-returns when `gateway == ""`, the `state.go` ConnState machine has 7 fragmented AP entry paths, and `internal/mdns/interface.go::checkInterfaceChanges` reconfigures every 10s when an interface loses its IP — together producing a silent stuck state that violates the never-silent-failure constraint stated in the supervision PS.
@@ -42,7 +48,7 @@ Every scenario below maps to a deterministic decision over `(Tick, Ledger, UserI
 - **A5** Cold-boot device init slow — grace window suppresses action (system uptime, not process — S1-rev)
 - **A6** WiFi rfkill stuck on with profiles configured — Faulted (intent contradicts), recovery via rfkill soft-unblock
 - **A7** HW Faulted while onboarding install_disk in progress — both bounce and reboot deferred until `SystemBusy()=false`
-- **A8** Multi-device-per-kind ignored — second wlan/eth device present, supervisor picks first NM-managed device of each kind, others ignored
+- **A8** Multi-device-per-kind ignored — second wlan/eth device present, supervisor picks first NM-managed device of each kind, others ignored. The one exception is C10, which covers every port
 - **A9** WiFi rfkill **hard**-blocked (physical switch off) — `Snapshot.Hint = "physical wifi switch off"`; bounce won't help; AP impossible if no other uplink (Inactive status + Hint conveys this; owner sees in journald/mDNS-TXT or via captive portal if reaching us via eth)
 
 ### B. Medium / link faults
@@ -57,11 +63,12 @@ Every scenario below maps to a deterministic decision over `(Tick, Ledger, UserI
 - **C2** Router rebooting (transient <60s) — N-of-M dampens, no action
 - **C3** ISP down, router up — `NMConn=limited`, GwReachable=True — surface only
 - **C4** DHCP refused / lease expired — NM stuck Activating — bounce on persistence
-- **C5** IP conflict — surface only (NM handles)
+- **C5** IP conflict — NM handles one that it sees before it accepts the address: it declines the lease and asks for another. One that it sees later ends in C10. Piccolo OS switches this check off from `piccolo-os-support` 0.3.17 on, because of C10. Without the check, the port keeps its address and routes, and two devices that keep sharing an address take turns being online.
 - **C6** Captive portal upstream — `NMConn=portal` — surface only
 - **C7** DNS broken upstream — surface only
-- **C8** ARP-suppressed network — `GwReachable=False` + `L3Probe=Up` (TCP-connect succeeds) — surface only, no bounce. NMConn-disagreement is benign (advisory only). HW-Healthy + L3-dead persistent cases (DHCP wedge, stale post-reboot association) also fall into surface-only — NM handles its own re-association on disassoc; we don't second-guess.
+- **C8** ARP-suppressed network — `GwReachable=False` + `L3Probe=Up` (TCP-connect succeeds) — surface only, no bounce. NMConn-disagreement is benign (advisory only). HW-Healthy + L3-dead persistent cases (DHCP wedge, stale post-reboot association) also fall into surface-only — NM handles its own re-association on disassoc; we don't second-guess. The one exception is C10, where NM itself shows the fault and does not act on it.
 - **C9** Corporate guest WiFi blocking probe targets — TCP-connect to 8.8.8.8:53 / 1.1.1.1:53 both blocked. Falls into C8 surface-only behavior; no bounce.
+- **C10** Routes lost — another device claims the address after NM accepted it, for example when a router has restarted and hands out addresses again. NM drops the routes, sometimes all but the default route, and keeps the address and `Activated`. It starts over only when the lease has run out. If the lease was renewed before that, the address goes with the old lease, and the port has nothing at all until NM's internet check notices the loss (every 5 minutes, where that check works), or else until the new lease has run out too. Recognised by: activated, and either an IPv4 address without an IPv4 route to its own subnet, or no IPv4 address although NM holds a lease for one. A healthy port has that route, also in a network without a router and when it is kept off the internet on purpose (an address without a subnet, `/32`, has a direct route to its router instead). The list need not be empty: other routes can stay in it. A port with neither address nor lease is left alone: IPv4 is switched off there, or NM is still asking for an address. Repair: `Reconnect` every such port, at most every 20 minutes, never a reboot. Only while the server is offline: as long as it gets out, over another port or over the default route that is left, the port stays as it is. While the other device keeps the address, the fault can come back after a reconnect, and then without that default route: this can prolong an outage of more than 90 s.
 
 ### D. Configuration drift (AP-handover triggers)
 - **D1** SSID renamed — saved profile never appears in scan — AP after retries
@@ -178,7 +185,8 @@ type ActionLedger struct {
     // Volatile — /run/piccolo/net-ledger-volatile.json — cleared on boot
     Bounces       map[DeviceKind][]time.Time
     APToggles     []APEvent
-    LastBounceAt  map[DeviceKind]time.Time   // F-B1 fix: post-action quiet period anchor
+    LastBounceAt  map[DeviceKind]time.Time   // F-B1 fix: post-action quiet period anchor. A Reconnect (C10)
+                                             // sets it too, but uses no Bounces slot
 }
 
 type UserIntent struct {
@@ -223,7 +231,7 @@ func decideHW(obs DeviceObservation, ledger ActionLedger, tick Tick, sys SystemS
 func decideAP(tick Tick, ledger ActionLedger, intent UserIntent, sys SystemState) APAction
 
 // Action union types
-type HWAction interface{}  // Bounce(dev) | Reboot | Wait
+type HWAction interface{}  // Bounce(dev) | Reconnect(dev, ports) | Reboot | Wait
 type APAction interface{}  // APEnter | APExit | APUnchanged
 
 // B3-rev fix: legacy wire-contract preservation for /api/wifi/status.
@@ -280,6 +288,12 @@ func deriveLegacyState(tick Tick, apActive bool) string
 # closes mid-tick TOCTOU between deciders.
 if tick.SystemBusy: return Wait
 
+# C10: a connected port that has lost its routes. Checked on every port, not only
+# the first of its kind; 3-of-3 dampened and silent in the quiet period. It uses
+# no bounce slot, so it can never lead to a reboot.
+if obs.LostRoutes AND tick.L3Probe == Down AND ledger.LastBounceAt[dev] >= 20min ago:
+    return Reconnect(dev, obs.LostRoutes)
+
 # Per-device action ladder (S5-rev: HW evaluated before AP within a tick)
 if obs.HWHealth == Faulted AND past-grace:
     if tick.L3Probe == Down:                             # primary L3-truth (B5-rev: TCP-connect probe, NOT NMConn)
@@ -324,7 +338,7 @@ return APUnchanged   # AP impossible when wifi HW is Faulted; Snapshot.Hint surf
 After `decideHW` and `decideAP` complete, the orchestrator constructs a fresh `Supervisor.Snapshot()` from `(Tick, Ledger, UserIntent, SystemState, hwActions, apAction)`. Status enum per device:
 
 - `Healthy` — proved working
-- `Recovering` — bounce or reboot just initiated, in quiet period
+- `Recovering` — bounce, reconnect or reboot just initiated, in quiet period
 - `WedgedAwaitingBudget` — Faulted, budget temporarily depleted
 - `WedgedAwaitingPrecondition` — Faulted, blocked on `SystemBusy()` (onboarding install_disk)
 - `EnvSuspected` — HW Healthy + L3 dead persistent
@@ -360,7 +374,7 @@ Snapshot writes are atomic (whole-snapshot RWMutex swap, never partial); readers
 - **Tick interval:** 30s
 - **Cold-boot grace:** 60s, sourced from **system uptime** via `/proc/uptime` (S1-rev: NOT process uptime — piccolod restart doesn't reset grace if system has been up for hours)
 - **N-of-M (HW + L3):** 3-of-3
-- **Post-action quiet period (F-B1, F-S13 fix):** 3 ticks (~90s) after any Bounce — N-of-M counters do not advance for that device during this window. Reduced from iter-2's 5 ticks: bounce settles within 5–10s in practice; 90s of suppression is sufficient and the worst-case-cluster latency drops accordingly.
+- **Post-action quiet period (F-B1, F-S13 fix):** 3 ticks (~90s) after any Bounce or Reconnect — N-of-M counters do not advance for that device during this window. Reduced from iter-2's 5 ticks: bounce settles within 5–10s in practice; 90s of suppression is sufficient and the worst-case-cluster latency drops accordingly.
 - **Action latency:**
   - Steady-state: ~90s after fault first observed (3-of-3 ticks)
   - Worst-case post-bounce cluster (F-S13 honest framing): ~3min (90s quiet period + 90s N-of-M for the new fault)
@@ -370,17 +384,20 @@ Snapshot writes are atomic (whole-snapshot RWMutex swap, never partial); readers
 
 ## Actuators (output layer — side-effect surface)
 
-### `DeviceActuator` (per-device bounce mechanism — M5)
+### `DeviceActuator` (per-device bounce mechanism — M5 — and reconnect)
 
 ```go
 type DeviceActuator interface {
     Bounce(ctx context.Context, dev DeviceKind) error
+    Reconnect(dev DeviceKind, port PortRef) error
 }
 ```
 
 Dispatch by kind:
 - **WiFi**: `rfkill unblock wifi` → `nmcli radio wifi off` → 2s sleep → `nmcli radio wifi on` (subsumes M2)
-- **Ethernet**: `nmcli device disconnect <iface>` → 2s sleep → `nmcli device connect <iface>`
+- **Ethernet**: `nmcli device set <iface> managed no` → `nmcli device set <iface> managed yes`, then NM autoconnects. This line used to say disconnect → connect, but until 2026-12-29 the code only disconnected the port. A bounce only happens while NM calls the port unmanaged or unavailable, where there is nothing to disconnect. NM also refuses an activation that names no profile, and a port it never managed has none yet. Seen to bring back an unmanaged port; an unavailable port with its cable in could not be produced for a test.
+
+`Reconnect` (C10) activates the port's current profile again, for either kind. It first looks whether the routes are still missing: some seconds have passed since the probe, and the owner may have just picked another network.
 
 Holds a per-device mutex so AP-mode entry cannot race with WiFi bounce.
 
@@ -492,7 +509,7 @@ elif obs.HWHealth == Inactive OR obs.RfkillHard:      status = Inactive
 else:                                                 status = Healthy
 ```
 
-`Recovering` means "supervisor has initiated a bounce within the quiet period; outcome observable on next tick." It does not promise the bounce will succeed.
+`Recovering` means "supervisor has initiated a bounce or reconnect within the quiet period; outcome observable on next tick." It does not promise the bounce will succeed.
 
 `Snapshot.Hint` is a single string. At most one of these applies at a time; if multiple are technically possible, the orchestrator picks the most specific:
 - `"physical wifi switch off"` — rfkill hard-blocked
@@ -570,7 +587,7 @@ Captive portal credential-entry path calls `SetForceAP(false)` then `RequestProb
 
 ### Site explicitly NOT touched (catalog completeness — F-S7)
 
-- Multi-device-per-kind (USB WiFi dongle as second `wlan*`, USB ethernet as second `eth*`) — declared single-device-per-kind constraint: probe layer picks the first NM-managed device of each kind, additional devices ignored. Catalog entry **A8** added. Re-scope if production hardware demands it.
+- Multi-device-per-kind (USB WiFi dongle as second `wlan*`, USB ethernet as second `eth*`) — declared single-device-per-kind constraint: probe layer picks the first NM-managed device of each kind, additional devices ignored except for lost routes (**C10**). Catalog entry **A8** added. Re-scope if production hardware demands it.
 
 ### New files
 
@@ -632,7 +649,7 @@ Specifically:
 | Stage | Deliverable | Reviewable as |
 |---|---|---|
 | 1 | `observation.go` + `probe*.go` + `system_state.go` + `ledger.go` — observer-only `Supervisor.Run(ctx)` started from `cmd/piccolod/main.go`; outputs discarded | Pure data; unit-tested with NM mocks. Verify Tick output across 6 representative scenarios (A1, B1, C3, D2, F2, G1). |
-| 2 | `decide_hw.go` + `decide_ap.go` + `snapshot.go` — pure functions + Snapshot construction + `deriveLegacyState` | Full catalog (41 scenarios) as parameterized unit tests over `(Tick, Ledger, Intent) → (Actions, Snapshot)`. |
+| 2 | `decide_hw.go` + `decide_ap.go` + `snapshot.go` — pure functions + Snapshot construction + `deriveLegacyState` | Full catalog as parameterized unit tests over `(Tick, Ledger, Intent) → (Actions, Snapshot)`. |
 | 3 | `actuator.go` — `DeviceActuator` per-kind bounce, `APModeActuator`, `SystemActuator` | Integration tests on dev VM. Verify per-kind bounce (M5), reboot precondition (`SystemBusy()` gate via `update.Manager.Status` + onboarding state), per-device mutex against AP entry. |
 | 4 | `orchestrator.go` cutover — delete `state.go`, `watchdog.go`, `handleAPTransition`, `apRetryActive`, `revertAPState`, `determineInitialState`; rewrite `manager.go::Status / APStatus / Start.onTransition`; wire mDNS TXT and captive portal to read `Supervisor.Snapshot()` | Big-bang commit. Revert is single-commit. End-to-end soak on dev VM with simulated A1/D2/F2/G1. |
 | 5 | `mdns/interface.go` rewrite — IP-loss tolerance (3-of-3 ticks at 10s cadence + interface-down kernel signal disambiguation) | Unit tests with simulated interface flap. Verify no 10s reconfig storm. |
@@ -657,7 +674,7 @@ Stages 1-3 land additively without touching `manager.go`. Stage 4 is the cutover
 2. **AP-toggle re-entry semantics with G1** — exit always permitted; re-entry rate-shaped at 4/h OR 10min cooldown (S2-rev). Verify on dev VM that a flapping eth can't lock the device out of AP recovery indefinitely.
 3. **N-of-M with rare devices that flap intentionally** — some kernel drivers transient-Unavailable during regulatory domain changes / channel hops. 3-of-3 over 90s should absorb; needs validation on real HW.
 4. **rfkill state source consistency** — `/sys/class/rfkill/rfkill*/{soft,hard,type}` is the canonical kernel surface; `nmcli radio wifi` is derived. Probe reads sysfs only.
-5. **Catalog completeness** — 41 scenarios from one real incident + reasoned enumeration + reviewer audit. Rare combinations may surface during validation. Adding new tests is cheap (parameterized over decider signatures).
+5. **Catalog completeness** — the scenarios come from one real incident + reasoned enumeration + reviewer audit. Rare combinations may surface during validation. Adding new tests is cheap (parameterized over decider signatures).
 6. **mDNS `checkInterfaceChanges` rewrite scope** — verify the storm fix doesn't regress legitimate interface re-add scenarios (e.g., USB ethernet hot-plug on Pi). Interplay with `mdns/resilience.go::performHealthCheck` is **deferred** (S3-rev): captured as `deferred_mdns_resilience_collapse.md`.
 7. **`health.Tracker` collapse vs parallel-feed** — A2-rev. `manager.go::Start` `onTransition` callback drives `health.Tracker`. New design subscribes to Snapshot updates and feeds `health.Tracker` from `(DeviceStatus, Connectivity)`. Whether to ultimately delete `health.Tracker` in favor of Snapshot-only is **deferred** — captured as `deferred_health_tracker_collapse.md`.
 

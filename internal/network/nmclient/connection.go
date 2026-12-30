@@ -69,17 +69,21 @@ func (c *DBusClient) Connect(device dbus.ObjectPath, ssid, passphrase string) (d
 	return settingsPath, activePath, err
 }
 
-// Disconnect deactivates the active connection on the device.
-func (c *DBusClient) Disconnect(device dbus.ObjectPath) error {
-	v, err := c.prop(device, nmDeviceInterface, "ActiveConnection")
+// Reconnect activates the profile of an active connection again on its device.
+//
+// There is deliberately no disconnect first. NetworkManager replaces the old
+// connection itself, and it keeps a device that was disconnected on request off
+// until someone connects it.
+func (c *DBusClient) Reconnect(active, device dbus.ObjectPath) error {
+	v, err := c.prop(active, nmActiveConnInterface, "Connection")
 	if err != nil {
 		return err
 	}
-	acPath, ok := v.Value().(dbus.ObjectPath)
-	if !ok || !acPath.IsValid() || acPath == "/" {
-		return nil // already disconnected
+	profile, ok := v.Value().(dbus.ObjectPath)
+	if !ok || !profile.IsValid() || profile == "/" {
+		return fmt.Errorf("nmclient: %s names no profile", active)
 	}
-	return c.nm().Call(nmInterface+".DeactivateConnection", 0, acPath).Err
+	return c.nm().Call(nmInterface+".ActivateConnection", 0, profile, device, dbus.ObjectPath("/")).Err
 }
 
 // SavedWiFiConnections returns all persisted WiFi connection profiles.

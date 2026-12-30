@@ -24,6 +24,7 @@ const (
 	nmSettingsConnIface   = "org.freedesktop.NetworkManager.Settings.Connection"
 	nmIP4ConfigInterface  = "org.freedesktop.NetworkManager.IP4Config"
 	nmIP6ConfigInterface  = "org.freedesktop.NetworkManager.IP6Config"
+	nmDHCP4ConfInterface  = "org.freedesktop.NetworkManager.DHCP4Config"
 
 	dbusPropertiesInterface = "org.freedesktop.DBus.Properties"
 )
@@ -374,11 +375,40 @@ type ActiveConnectionInfo struct {
 	IP6RoutesKnown     bool
 	RouteMetric        uint32
 	Devices            []dbus.ObjectPath
+
+	// IP4NoSubnetRoute: the IPv4 route list was read, and the route to the
+	// port's own subnet is not in it. A healthy connection has that route, also
+	// in a network without a router and on a port that is kept off the internet
+	// on purpose. Other routes in the list say nothing: they can outlive it.
+	IP4NoSubnetRoute bool
+
+	// IP4Leased: NetworkManager holds a DHCP lease for an IPv4 address. Read only
+	// when the port has no address.
+	IP4Leased bool
 }
 
 // IsHotspot returns true if this connection is a piccolo AP hotspot.
 func (i *ActiveConnectionInfo) IsHotspot() bool {
 	return i != nil && strings.HasPrefix(i.ID, HotspotIDPrefix)
+}
+
+// LostIPv4Routes reports a connection that is activated, but whose port has lost
+// the route to its own subnet, or even the address it holds a lease for.
+//
+// NetworkManager gets there when another device claims the address after it was
+// accepted. It drops the routes, sometimes all but the default route, keeps the
+// address, and still says "activated". It starts over only when the lease has run
+// out. If the lease was renewed before that, the address goes with the old lease,
+// and the port can have nothing at all until the new one has run out too.
+func (i *ActiveConnectionInfo) LostIPv4Routes() bool {
+	if i == nil || i.IsHotspot() ||
+		NMActiveConnectionState(i.State) != NMActiveConnectionStateActivated {
+		return false
+	}
+	if i.IP4Address == "" {
+		return i.IP4Leased
+	}
+	return i.IP4NoSubnetRoute
 }
 
 // HotspotOpts configures AP mode hotspot activation.

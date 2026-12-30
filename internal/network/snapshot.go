@@ -8,7 +8,7 @@ type DeviceStatus int
 
 const (
 	StatusHealthy                    DeviceStatus = iota
-	StatusRecovering                              // bounce/reboot just initiated, in quiet period
+	StatusRecovering                              // bounce/reconnect/reboot just initiated, in quiet period
 	StatusWedgedAwaitingBudget                    // Faulted, budget exhausted
 	StatusWedgedAwaitingPrecondition              // Faulted, blocked on SystemBusy()
 	StatusEnvSuspected                            // HW Healthy + L3 dead persistent

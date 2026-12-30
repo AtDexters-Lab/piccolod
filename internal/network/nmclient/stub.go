@@ -27,7 +27,8 @@ type StubClient struct {
 	ScanResult                  []AccessPoint
 	ScanErr                     error
 	ConnectErr                  error
-	DisconnectErr               error
+	ReconnectErr                error
+	SetManagedErr               error
 	ConnectPath                 dbus.ObjectPath
 	ConnectActivePath           dbus.ObjectPath
 	SavedConnections            []ConnectionProfile
@@ -169,9 +170,14 @@ func (s *StubClient) Connect(device dbus.ObjectPath, ssid, passphrase string) (d
 	return s.ConnectPath, s.ConnectActivePath, s.ConnectErr
 }
 
-func (s *StubClient) Disconnect(device dbus.ObjectPath) error {
-	s.record("Disconnect", device)
-	return s.DisconnectErr
+func (s *StubClient) Reconnect(active, device dbus.ObjectPath) error {
+	s.record("Reconnect", active, device)
+	return s.ReconnectErr
+}
+
+func (s *StubClient) SetManaged(device dbus.ObjectPath, managed bool) error {
+	s.record("SetManaged", device, managed)
+	return s.SetManagedErr
 }
 
 func (s *StubClient) SavedWiFiConnections() ([]ConnectionProfile, error) {

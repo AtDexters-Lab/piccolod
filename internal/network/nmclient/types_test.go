@@ -139,7 +139,7 @@ func TestMergeDefaultRouteMetricTreatsMissingMetricAsZero(t *testing.T) {
 
 func TestObserveDefaultRoutesDoesNotTreatGatewayAsDefaultRoute(t *testing.T) {
 	cfg := ipConfigSnapshot{Gateway: "192.168.1.1"}
-	observeDefaultRoutes(&cfg, []map[string]dbus.Variant{{
+	observeRoutes(&cfg, []map[string]dbus.Variant{{
 		"dest":   dbus.MakeVariant("192.168.1.0"),
 		"prefix": dbus.MakeVariant(uint32(24)),
 		"metric": dbus.MakeVariant(uint32(5)),
@@ -152,7 +152,7 @@ func TestObserveDefaultRoutesDoesNotTreatGatewayAsDefaultRoute(t *testing.T) {
 
 func TestObserveDefaultRoutesMarksDefaultRouteMetric(t *testing.T) {
 	cfg := ipConfigSnapshot{Gateway: "192.168.1.1"}
-	observeDefaultRoutes(&cfg, []map[string]dbus.Variant{{
+	observeRoutes(&cfg, []map[string]dbus.Variant{{
 		"dest":   dbus.MakeVariant("0.0.0.0"),
 		"prefix": dbus.MakeVariant(uint32(0)),
 		"metric": dbus.MakeVariant(uint32(50)),
@@ -160,6 +160,46 @@ func TestObserveDefaultRoutesMarksDefaultRouteMetric(t *testing.T) {
 
 	if !cfg.HasDefaultRoute || !cfg.RouteMetricKnown || cfg.RouteMetric != 50 {
 		t.Fatalf("default route snapshot = %+v, want default metric 50", cfg)
+	}
+}
+
+// Rows as NetworkManager reports them. Other routes can stay in the list after
+// the one to the port's own subnet is gone.
+func TestObserveRoutesNoticesALostSubnetRoute(t *testing.T) {
+	type row = map[string]dbus.Variant
+	direct := func(dest string, prefix uint32) row {
+		return row{"dest": dbus.MakeVariant(dest), "prefix": dbus.MakeVariant(prefix)}
+	}
+	const router = "192.0.2.1"
+	viaRouter := func(dest string, prefix uint32) row {
+		r := direct(dest, prefix)
+		r["next-hop"] = dbus.MakeVariant(router)
+		return r
+	}
+
+	cases := []struct {
+		name    string
+		address string
+		gateway string
+		rows    []row
+		lost    bool
+	}{
+		{"healthy", "192.0.2.37", router, []row{direct("192.0.2.0", 24), viaRouter("10.0.0.0", 8), viaRouter("0.0.0.0", 0)}, false},
+		{"no router in the network", "192.0.2.37", "", []row{direct("192.0.2.0", 24)}, false},
+		{"address without a subnet", "198.51.100.7", router, []row{direct(router, 32), viaRouter("0.0.0.0", 0)}, false},
+		{"everything gone", "192.0.2.37", "", nil, true},
+		{"extra route left", "192.0.2.37", "", []row{viaRouter("10.0.0.0", 8)}, true},
+		{"extra route without a router left", "192.0.2.37", "", []row{direct("10.0.0.0", 8)}, true},
+		{"default route left", "192.0.2.37", router, []row{viaRouter("0.0.0.0", 0)}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := ipConfigSnapshot{Gateway: tc.gateway, Addresses: []string{tc.address}}
+			observeRoutes(&cfg, tc.rows)
+			if cfg.NoSubnetRoute != tc.lost {
+				t.Errorf("subnet route lost = %v, want %v", cfg.NoSubnetRoute, tc.lost)
+			}
+		})
 	}
 }
 

@@ -38,6 +38,7 @@ type Prober struct {
 	mu                sync.Mutex
 	consecHWFault     map[DeviceKind]int
 	consecConfigFault map[DeviceKind]int
+	consecLostRoutes  map[dbus.ObjectPath]int
 	consecL3Down      int
 	lastReasonByDev   map[dbus.ObjectPath]nmclient.NMDeviceStateReason
 
@@ -184,6 +185,11 @@ func (p *Prober) Probe(ctx context.Context, led ActionLedger, now time.Time) Tic
 	}
 
 	projection := p.probeTransitionProjection(ConnectivityUnknown)
+	for kind, ports := range p.dampenLostRoutes(projection.probes, led, now) {
+		obs := devices[kind]
+		obs.LostRoutes = ports
+		devices[kind] = obs
+	}
 	activeUplink, activeUplinkIface, projected := activeUplinkFromProjection(projection)
 	if !projected {
 		// Class-level DeviceObservation is sufficient for recovery decisions,
@@ -305,6 +311,30 @@ func (p *Prober) dampenConfigFault(kind DeviceKind, candidate Tri, led ActionLed
 	}
 	p.consecConfigFault[kind] = 0
 	return candidate
+}
+
+// dampenLostRoutes applies the same 3-of-3 rule and quiet period to connected
+// ports that have lost their routes. It counts per port and returns every such
+// port, so a host with several ports is covered.
+func (p *Prober) dampenLostRoutes(probes []transitionInterfaceProbe, led ActionLedger, now time.Time) map[DeviceKind][]PortRef {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	counts := make(map[dbus.ObjectPath]int)
+	lost := make(map[DeviceKind][]PortRef)
+	for _, probe := range probes {
+		if last, ok := led.LastBounceAt[probe.kind]; ok && now.Sub(last) < QuietPeriod {
+			continue
+		}
+		if !probe.linkUp || !probe.info.LostIPv4Routes() {
+			continue
+		}
+		counts[probe.path] = min(p.consecLostRoutes[probe.path]+1, NofM)
+		if counts[probe.path] >= NofM {
+			lost[probe.kind] = append(lost[probe.kind], PortRef{Iface: probe.iface, Path: probe.path})
+		}
+	}
+	p.consecLostRoutes = counts
+	return lost
 }
 
 func (p *Prober) dampenL3(raw L3ProbeResult) L3ProbeResult {

@@ -7,6 +7,7 @@ import (
 	"log"
 	"math"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 
@@ -278,6 +279,11 @@ func (c *DBusClient) WirelessEnabled() (bool, error) {
 	return v.Value().(bool), nil
 }
 
+// SetManaged tells NetworkManager to manage the device or to let go of it.
+func (c *DBusClient) SetManaged(device dbus.ObjectPath, managed bool) error {
+	return c.setProp(device, nmDeviceInterface, "Managed", managed)
+}
+
 // SetWirelessEnabled enables or disables the WiFi radio.
 func (c *DBusClient) SetWirelessEnabled(enabled bool) error {
 	return c.setProp(dbus.ObjectPath(nmObjectPath), nmInterface, "WirelessEnabled", enabled)
@@ -323,11 +329,15 @@ func (c *DBusClient) ActiveConnectionInfo(device dbus.ObjectPath) (*ActiveConnec
 			info.IP4Gateway = ip4.Gateway
 			info.IP4HasDefaultRoute = ip4.HasDefaultRoute
 			info.IP4RoutesKnown = ip4.RoutesKnown
+			info.IP4NoSubnetRoute = ip4.NoSubnetRoute
 			info.RouteMetric, routeMetricKnown = mergeDefaultRouteMetric(info.RouteMetric, routeMetricKnown, ip4)
 			if len(ip4.Addresses) > 0 {
 				info.IP4Address = ip4.Addresses[0]
 			}
 		}
+	}
+	if info.IP4Address == "" {
+		info.IP4Leased = c.holdsLease(acPath)
 	}
 
 	if ip6V, err := c.prop(acPath, nmActiveConnInterface, "Ip6Config"); err == nil {
@@ -351,6 +361,7 @@ type ipConfigSnapshot struct {
 	Nameservers      []string
 	HasDefaultRoute  bool
 	RoutesKnown      bool
+	NoSubnetRoute    bool
 	RouteMetric      uint32
 	RouteMetricKnown bool
 }
@@ -367,6 +378,26 @@ func mergeDefaultRouteMetric(current uint32, currentKnown bool, cfg ipConfigSnap
 		return metric, true
 	}
 	return current, true
+}
+
+// holdsLease reports whether NetworkManager has a DHCP lease for an IPv4 address
+// of the connection.
+func (c *DBusClient) holdsLease(active dbus.ObjectPath) bool {
+	v, err := c.prop(active, nmActiveConnInterface, "Dhcp4Config")
+	if err != nil {
+		return false
+	}
+	path, _ := v.Value().(dbus.ObjectPath)
+	if !path.IsValid() || path == "/" {
+		return false
+	}
+	v, err = c.prop(path, nmDHCP4ConfInterface, "Options")
+	if err != nil {
+		return false
+	}
+	options, _ := v.Value().(map[string]dbus.Variant)
+	_, leased := options["ip_address"]
+	return leased
 }
 
 // readIPConfig extracts address, route, and DNS hints from an IP config object.
@@ -389,7 +420,7 @@ func (c *DBusClient) readIPConfig(path dbus.ObjectPath, iface string) ipConfigSn
 
 	if routeV, err := c.prop(path, iface, "RouteData"); err == nil {
 		out.RoutesKnown = true
-		observeDefaultRoutes(&out, variantDictSlice(routeV.Value()))
+		observeRoutes(&out, variantDictSlice(routeV.Value()))
 	}
 
 	if nsV, err := c.prop(path, iface, "NameserverData"); err == nil {
@@ -414,8 +445,14 @@ func (c *DBusClient) readIPConfig(path dbus.ObjectPath, iface string) ipConfigSn
 	return out
 }
 
-func observeDefaultRoutes(out *ipConfigSnapshot, routes []map[string]dbus.Variant) {
+// observeRoutes looks for a default route and for the route to the port's own
+// subnet. Gateway and Addresses must have been read before.
+func observeRoutes(out *ipConfigSnapshot, routes []map[string]dbus.Variant) {
+	out.NoSubnetRoute = true
 	for _, row := range routes {
+		if routeDataIsOwnSubnet(row, out) {
+			out.NoSubnetRoute = false
+		}
 		if !routeDataIsDefault(row) {
 			continue
 		}
@@ -451,6 +488,28 @@ func variantDictSlice(v any) []map[string]dbus.Variant {
 		return out
 	}
 	return nil
+}
+
+// routeDataIsOwnSubnet reports whether the row leads straight to the network
+// the port is in: it has no next hop, and an address of the port lies in it. An
+// address without a subnet (/32) has such a route to its router instead.
+func routeDataIsOwnSubnet(row map[string]dbus.Variant, cfg *ipConfigSnapshot) bool {
+	if _, viaRouter := row["next-hop"]; viaRouter {
+		return false
+	}
+	dest, _ := row["dest"].Value().(string)
+	bits, _ := variantUint32(row["prefix"])
+	first, err := netip.ParseAddr(dest)
+	if err != nil {
+		return false
+	}
+	network := netip.PrefixFrom(first, int(bits))
+	for _, s := range append([]string{cfg.Gateway}, cfg.Addresses...) {
+		if own, err := netip.ParseAddr(s); err == nil && network.Contains(own) {
+			return true
+		}
+	}
+	return false
 }
 
 func routeDataIsDefault(row map[string]dbus.Variant) bool {
